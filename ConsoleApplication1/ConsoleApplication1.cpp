@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
     ULONGLONG last = GetTickCount64();
     bool shown = false;
     const float invW = 1.0f / W, invH = 1.0f / H, aspect = (float)W / H;
-    puts("Running. Ctrl+Alt+Q to quit. WARNING: strong shaking and flicker-like motion.");
+    puts("[i] Running. Ctrl+Alt+Q to quit. WARNING: strong shaking and flicker-like motion.");
 
     for (;;) {
         MSG msg;
@@ -263,7 +263,7 @@ int main(int argc, char** argv) {
             (GetAsyncKeyState('Q') & 0x8000)) break;
 
         // grab desktop
-        if (!dup && FAILED(out1->DuplicateOutput(dev, &dup))) { dup = nullptr; Sleep(200); continue; }
+        if (!dup && FAILED(out1->DuplicateOutput(dev, &dup))) { dup = nullptr; Sleep(10); continue; }
         DXGI_OUTDUPL_FRAME_INFO info; IDXGIResource* res = nullptr;
         HRESULT hr = dup->AcquireNextFrame(0, &info, &res);
         if (SUCCEEDED(hr)) {
