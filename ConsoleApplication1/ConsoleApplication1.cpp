@@ -1,6 +1,6 @@
 // bassshake.cpp - "camera filming a speaker" effect driven by system bass. Windows 10 2004+.
 // MSVC:  cl /EHsc /O2 bassshake.cpp
-// MinGW: g++ -O2 bassshake.cpp -o bassshake.exe -ld3d11 -ld3dcompiler -ldxgi -lole32 -luser32 -static
+// MinGW: g++ -O2 bassshake.cpp -o bassshake.exe -ld3d11 -ld3dcompiler -ldxgi -lole32 -luser32 -lwinmm -static
 // Run:   bassshake [gain] [--potato]   (gain default 1.0)   |   bassshake --test
 // Quit:  Ctrl+Alt+Q
 #define NOMINMAX
@@ -22,6 +22,7 @@
 #pragma comment(lib, "dxgi")
 #pragma comment(lib, "ole32")
 #pragma comment(lib, "user32")
+#pragma comment(lib, "winmm")
 #endif
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
@@ -75,6 +76,8 @@ struct Loopback {
     IAudioCaptureClient* cap = nullptr;
     int channels = 0;
     Bands bands;
+    float msLow = 0, msPunch = 0, k = 0;   // running mean square, ~20 ms
+    ULONGLONG lastData = 0;
 
     void init() {
         IMMDeviceEnumerator* en; IMMDevice* dev; WAVEFORMATEX* f;
@@ -88,6 +91,7 @@ struct Loopback {
         if (!isFloat) { fprintf(stderr, "mix format is not float32\n"); exit(1); }
         channels = f->nChannels;
         bands.init((float)f->nSamplesPerSec);
+        k = 1.0f / (0.02f * f->nSamplesPerSec);
         check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
             2000000, 0, f, nullptr), "Initialize loopback");
         check(client->GetService(__uuidof(IAudioCaptureClient), (void**)&cap), "GetService");
@@ -95,9 +99,9 @@ struct Loopback {
         CoTaskMemFree(f); dev->Release(); en->Release();
     }
 
-    // RMS of each band over everything captured since the last call.
+    // Smoothed RMS of each band.
     void read(float& low, float& punch) {
-        double el = 0, ep = 0; int n = 0; UINT32 pk = 0;
+        UINT32 pk = 0;
         while (SUCCEEDED(cap->GetNextPacketSize(&pk)) && pk) {
             BYTE* data; UINT32 frames; DWORD flags;
             check(cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr), "GetBuffer");
@@ -107,12 +111,15 @@ struct Loopback {
                 if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT))
                     for (int c = 0; c < channels; c++) x += s[i * channels + c];
                 bands.run(x / channels, l, p);
-                el += l * l; ep += p * p; n++;
+                msLow += k * (l * l - msLow);
+                msPunch += k * (p * p - msPunch);
             }
+            lastData = GetTickCount64();
             cap->ReleaseBuffer(frames);
         }
-        low = n ? (float)sqrt(el / n) : 0;
-        punch = n ? (float)sqrt(ep / n) : 0;
+        if (GetTickCount64() - lastData > 60) msLow = msPunch = 0;   // stream stopped
+        low = sqrtf(msLow);
+        punch = sqrtf(msPunch);
     }
 };
 
@@ -139,9 +146,9 @@ float4 ps(V i) : SV_Target {
     float2 uv = p + 0.5 + offset;
     [branch] if (dot(blur, blur) < 1e-7) return float4(tex.SampleLevel(smp, uv, 0).rgb, 1);
     float3 col = 0;
-    for (int k = 0; k < 12; k++)
-        col += tex.SampleLevel(smp, uv + blur * (k / 11.0 - 0.5), 0).rgb;
-    return float4(col / 12, 1);
+    for (int k = 0; k < 8; k++)
+        col += tex.SampleLevel(smp, uv + blur * (k / 7.0 - 0.5), 0).rgb;
+    return float4(col / 8, 1);
 }
 // potato: shake only, one sample, no curve/roll/blur
 float4 ps_potato(V i) : SV_Target { return float4(tex.SampleLevel(smp, i.uv + offset, 0).rgb, 1); }
@@ -197,8 +204,9 @@ int main(int argc, char** argv) {
     ID3D11Device* dev; ID3D11DeviceContext* ctx;
     check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
         D3D11_SDK_VERSION, &dev, nullptr, &ctx), "D3D11CreateDevice");
-    IDXGIDevice* xdev; IDXGIAdapter* ad; IDXGIOutput* out; IDXGIOutput1* out1; IDXGIFactory* fac;
-    check(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&xdev), "IDXGIDevice");
+    IDXGIDevice1* xdev; IDXGIAdapter* ad; IDXGIOutput* out; IDXGIOutput1* out1; IDXGIFactory* fac;
+    check(dev->QueryInterface(__uuidof(IDXGIDevice1), (void**)&xdev), "IDXGIDevice1");
+    check(xdev->SetMaximumFrameLatency(1), "SetMaximumFrameLatency");
     check(xdev->GetAdapter(&ad), "GetAdapter");
     check(ad->EnumOutputs(0, &out), "EnumOutputs");
     check(out->QueryInterface(__uuidof(IDXGIOutput1), (void**)&out1), "IDXGIOutput1");
@@ -259,7 +267,11 @@ int main(int argc, char** argv) {
     float envLow = 0, envPunch = 0;
     UINT32 phX = 0, phY = 0, phR = 0;
     BYTE j = 0;
-    ULONGLONG last = GetTickCount64();
+    timeBeginPeriod(1);   // otherwise Sleep() rounds up to ~15.6 ms
+    LARGE_INTEGER freq, last, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&last);
+    float quiet = 1;      // seconds of silence; starts hidden
     bool shown = false;
     const float invW = 1.0f / W, invH = 1.0f / H, aspect = (float)W / H;
     puts("Running. Ctrl+Alt+Q to quit. WARNING: strong shaking and flicker-like motion.");
@@ -297,8 +309,8 @@ int main(int argc, char** argv) {
         }
 
         // audio -> envelopes (instant attack, short release)
-        ULONGLONG now = GetTickCount64();
-        float dt = std::min((now - last) / 1000.0f, 0.1f);
+        QueryPerformanceCounter(&now);
+        float dt = std::min((float)(now.QuadPart - last.QuadPart) / freq.QuadPart, 0.1f);
         last = now;
         float low, punch;
         audio.read(low, punch);
@@ -308,9 +320,10 @@ int main(int argc, char** argv) {
 
         // sub bass: slow wobble, small but visible. punch bass: violent jitter + smear.
         // nothing audible: hide overlay, skip all GPU work
-        if (envLow < 0.02f && envPunch < 0.05f) {
+        quiet = (envLow < 0.02f && envPunch < 0.05f) ? quiet + dt : 0;
+        if (quiet >= 1) {
             if (shown) { ShowWindow(hwnd, SW_HIDE); shown = false; }
-            Sleep(10);
+            Sleep(1);
             continue;
         }
 
@@ -344,7 +357,7 @@ int main(int argc, char** argv) {
             ctx->PSSetSamplers(0, 1, &samp);
             ctx->Draw(3, 0);
         }
-        check(sc->Present(potato ? 2 : 1, 0), "Present");
+        check(sc->Present(1, 0), "Present");
         if (copy && !shown) { ShowWindow(hwnd, SW_SHOWNOACTIVATE); shown = true; }
         if (!copy) Sleep(10);
     }
