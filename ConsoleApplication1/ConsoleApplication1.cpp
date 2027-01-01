@@ -1,7 +1,7 @@
 // bassshake.cpp - "camera filming a speaker" effect driven by system bass. Windows 10 2004+.
 // MSVC:  cl /EHsc /O2 bassshake.cpp
 // MinGW: g++ -O2 bassshake.cpp -o bassshake.exe -ld3d11 -ld3dcompiler -ldxgi -lole32 -luser32 -static
-// Run:   bassshake [gain]   (default 1.0)   |   bassshake --test
+// Run:   bassshake [gain] [--potato]   (gain default 1.0)   |   bassshake --test
 // Quit:  Ctrl+Alt+Q
 #define NOMINMAX
 #include <windows.h>
@@ -143,6 +143,8 @@ float4 ps(V i) : SV_Target {
         col += tex.SampleLevel(smp, uv + blur * (k / 11.0 - 0.5), 0).rgb;
     return float4(col / 12, 1);
 }
+// potato: shake only, one sample, no curve/roll/blur
+float4 ps_potato(V i) : SV_Target { return float4(tex.SampleLevel(smp, i.uv + offset, 0).rgb, 1); }
 )";
 
 // ---------- lookup tables, filled once at startup ----------
@@ -176,7 +178,12 @@ static ID3DBlob* compile(const char* entry, const char* target) {
 
 int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "--test")) return selfTest();
-    float gain = argc > 1 ? (float)atof(argv[1]) : 1.0f;
+    bool potato = false;
+    float gain = 1.0f;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--potato")) potato = true;
+        else gain = (float)atof(argv[i]);
+    }
     if (!(gain > 0)) gain = 1.0f;
 
     // Per-monitor DPI aware (v2), loaded dynamically for older SDKs.
@@ -219,7 +226,8 @@ int main(int argc, char** argv) {
     }
 
     DXGI_SWAP_CHAIN_DESC sd = {};
-    sd.BufferDesc.Width = W; sd.BufferDesc.Height = H;
+    const int div = potato ? 2 : 1;   // potato: half-res backbuffer, DXGI stretches it
+    sd.BufferDesc.Width = W / div; sd.BufferDesc.Height = H / div;
     sd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -233,7 +241,7 @@ int main(int argc, char** argv) {
     check(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back), "GetBuffer");
     check(dev->CreateRenderTargetView(back, nullptr, &rtv), "RTV");
 
-    ID3DBlob* vsb = compile("vs", "vs_4_0"), * psb = compile("ps", "ps_4_0");
+    ID3DBlob* vsb = compile("vs", "vs_4_0"), * psb = compile(potato ? "ps_potato" : "ps", "ps_4_0");
     ID3D11VertexShader* vs; ID3D11PixelShader* ps;
     check(dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &vs), "VS");
     check(dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &ps), "PS");
@@ -241,7 +249,7 @@ int main(int argc, char** argv) {
     D3D11_BUFFER_DESC bd = { sizeof(Params), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
     ID3D11Buffer* cb; check(dev->CreateBuffer(&bd, nullptr, &cb), "cbuffer");
     D3D11_SAMPLER_DESC sm = {};
-    sm.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sm.Filter = potato ? D3D11_FILTER_MIN_MAG_MIP_POINT : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_MIRROR;
     sm.MaxLOD = D3D11_FLOAT32_MAX;
     ID3D11SamplerState* samp; check(dev->CreateSamplerState(&sm, &samp), "sampler");
@@ -254,7 +262,7 @@ int main(int argc, char** argv) {
     ULONGLONG last = GetTickCount64();
     bool shown = false;
     const float invW = 1.0f / W, invH = 1.0f / H, aspect = (float)W / H;
-    puts("[i] Running. Ctrl+Alt+Q to quit. WARNING: strong shaking and flicker-like motion.");
+    puts("Running. Ctrl+Alt+Q to quit. WARNING: strong shaking and flicker-like motion.");
 
     for (;;) {
         MSG msg;
@@ -263,7 +271,7 @@ int main(int argc, char** argv) {
             (GetAsyncKeyState('Q') & 0x8000)) break;
 
         // grab desktop
-        if (!dup && FAILED(out1->DuplicateOutput(dev, &dup))) { dup = nullptr; Sleep(10); continue; }
+        if (!dup && FAILED(out1->DuplicateOutput(dev, &dup))) { dup = nullptr; Sleep(200); continue; }
         DXGI_OUTDUPL_FRAME_INFO info; IDXGIResource* res = nullptr;
         HRESULT hr = dup->AcquireNextFrame(0, &info, &res);
         if (SUCCEEDED(hr)) {
@@ -324,7 +332,7 @@ int main(int argc, char** argv) {
         p.aspect = aspect;
 
         if (copy) {
-            D3D11_VIEWPORT vp = { 0, 0, (float)W, (float)H, 0, 1 };
+            D3D11_VIEWPORT vp = { 0, 0, (float)(W / div), (float)(H / div), 0, 1 };
             ctx->UpdateSubresource(cb, 0, nullptr, &p, 0, 0);
             ctx->OMSetRenderTargets(1, &rtv, nullptr);
             ctx->RSSetViewports(1, &vp);
@@ -336,7 +344,7 @@ int main(int argc, char** argv) {
             ctx->PSSetSamplers(0, 1, &samp);
             ctx->Draw(3, 0);
         }
-        check(sc->Present(1, 0), "Present");
+        check(sc->Present(potato ? 2 : 1, 0), "Present");
         if (copy && !shown) { ShowWindow(hwnd, SW_SHOWNOACTIVATE); shown = true; }
         if (!copy) Sleep(10);
     }
