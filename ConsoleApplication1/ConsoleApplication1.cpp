@@ -121,6 +121,7 @@ static const char* SHADER = R"(
 Texture2D tex : register(t0);
 SamplerState smp : register(s0);
 cbuffer C : register(b0) { float2 offset; float2 blur; float bulge; float roll; float aspect; float pad; };
+
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD; };
 V vs(uint id : SV_VertexID) {
     V o;
@@ -133,17 +134,30 @@ float4 ps(V i) : SV_Target {
     p.x *= aspect;
     float r2 = dot(p, p);
     p *= (1 + bulge * r2) / (1 + bulge * 0.35);   // curvature
-    float s, c;
-    sincos(roll, s, c);
-    p = float2(c * p.x - s * p.y, s * p.x + c * p.y);
+    p += roll * float2(-p.y, p.x);   // small-angle rotation, no trig
     p.x /= aspect;
     float2 uv = p + 0.5 + offset;
+    [branch] if (dot(blur, blur) < 1e-7) return float4(tex.SampleLevel(smp, uv, 0).rgb, 1);
     float3 col = 0;
     for (int k = 0; k < 12; k++)
-        col += tex.Sample(smp, uv + blur * (k / 11.0 - 0.5)).rgb;
+        col += tex.SampleLevel(smp, uv + blur * (k / 11.0 - 0.5), 0).rgb;
     return float4(col / 12, 1);
 }
 )";
+
+// ---------- lookup tables, filled once at startup ----------
+static float SINE[1024];
+static float DIRX[256], DIRY[256];   // random unit vectors for jitter
+static void initLuts() {
+    for (int i = 0; i < 1024; i++) SINE[i] = sinf(i * 6.2831853f / 1024);
+    for (int i = 0; i < 256; i++) {
+        int a = rand() & 1023;
+        DIRX[i] = SINE[(a + 256) & 1023];
+        DIRY[i] = SINE[a];
+    }
+}
+// phase: full uint32 range = one turn
+static inline float lutSin(UINT32 ph) { return SINE[ph >> 22]; }
 
 struct Params { float ox, oy, bx, by, bulge, roll, aspect, pad; };
 
@@ -233,9 +247,13 @@ int main(int argc, char** argv) {
     ID3D11SamplerState* samp; check(dev->CreateSamplerState(&sm, &samp), "sampler");
 
     ID3D11Texture2D* copy = nullptr; ID3D11ShaderResourceView* srv = nullptr;
-    float envLow = 0, envPunch = 0, phase = 0;
+    initLuts();
+    float envLow = 0, envPunch = 0;
+    UINT32 phX = 0, phY = 0, phR = 0;
+    BYTE j = 0;
     ULONGLONG last = GetTickCount64();
     bool shown = false;
+    const float invW = 1.0f / W, invH = 1.0f / H, aspect = (float)W / H;
     puts("Running. Ctrl+Alt+Q to quit. WARNING: strong shaking and flicker-like motion.");
 
     for (;;) {
@@ -276,24 +294,34 @@ int main(int argc, char** argv) {
         last = now;
         float low, punch;
         audio.read(low, punch);
-        float decay = expf(-dt * 12);
+        float decay = std::max(0.0f, 1 - dt * 12);
         envLow = std::max(std::min(low * 3 * gain, 1.0f), envLow * decay);
         envPunch = std::max(std::min(punch * 4 * gain, 1.0f), envPunch * decay);
 
         // sub bass: slow wobble, small but visible. punch bass: violent jitter + smear.
-        phase += dt * 6.2831853f * 7;
+        // nothing audible: hide overlay, skip all GPU work
+        if (envLow < 0.02f && envPunch < 0.05f) {
+            if (shown) { ShowWindow(hwnd, SW_HIDE); shown = false; }
+            Sleep(10);
+            continue;
+        }
+
+        UINT32 step = (UINT32)(dt * 7 * 4294967296.0f);   // 7 Hz
+        phX += step;
+        phY += step + step / 4 + step / 16;               // ~1.3x
+        phR += step - step / 4 - step / 16;               // ~0.7x
+        j += 97;                                          // odd stride: visits all 256
         float hard = envPunch * envPunch;
-        float ang = (rand() % 628) / 100.0f;
-        float jit = 40 * hard;
-        float sign = (rand() & 1) ? 1.f : -1.f;
+        float dx = DIRX[j], dy = DIRY[j];
+        float wob = lutSin(phX);
         Params p = {};
-        p.ox = (sinf(phase) * 5 * envLow + cosf(ang) * jit) / W;
-        p.oy = (cosf(phase * 1.3f) * 7 * envLow + sinf(ang) * jit) / H;
-        p.bx = cosf(ang) * 70 * hard / W;
-        p.by = sinf(ang) * 70 * hard / H;
-        p.bulge = sinf(phase) * 0.05f * envLow + 0.18f * hard;
-        p.roll = sinf(phase * 0.7f) * 0.004f * envLow + sign * 0.015f * hard;
-        p.aspect = (float)W / H;
+        p.ox = (wob * 5 * envLow + dx * 40 * hard) * invW;
+        p.oy = (lutSin(phY + 0x40000000u) * 7 * envLow + dy * 40 * hard) * invH;
+        p.bx = dx * 70 * hard * invW;
+        p.by = dy * 70 * hard * invH;
+        p.bulge = wob * 0.05f * envLow + 0.18f * hard;
+        p.roll = lutSin(phR) * 0.004f * envLow + ((j & 1) ? 0.015f : -0.015f) * hard;
+        p.aspect = aspect;
 
         if (copy) {
             D3D11_VIEWPORT vp = { 0, 0, (float)W, (float)H, 0, 1 };
