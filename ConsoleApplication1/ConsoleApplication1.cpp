@@ -1,7 +1,7 @@
 // bassshake.cpp - "camera filming a speaker" effect driven by system bass. Windows 10 2004+.
 // MSVC:  cl /EHsc /O2 bassshake.cpp
 // MinGW: g++ -O2 bassshake.cpp -o bassshake.exe -ld3d11 -ld3dcompiler -ldxgi -lole32 -luser32 -lwinmm -static
-// Run:   bassshake [gain] [--potato]   (gain default 1.0)   |   bassshake --test
+// Run:   bassshake [gain] [--potato] [--ghost: 12 blur samples]   (gain default 1.0)   |   bassshake --test
 // Quit:  Ctrl+Alt+Q
 #define NOMINMAX
 #include <windows.h>
@@ -136,7 +136,7 @@ V vs(uint id : SV_VertexID) {
     o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return o;
 }
-float4 ps(V i) : SV_Target {
+float4 warp(V i, uniform int N) {
     float2 p = i.uv - 0.5;
     p.x *= aspect;
     float r2 = dot(p, p);
@@ -146,10 +146,12 @@ float4 ps(V i) : SV_Target {
     float2 uv = p + 0.5 + offset;
     [branch] if (dot(blur, blur) < 1e-7) return float4(tex.SampleLevel(smp, uv, 0).rgb, 1);
     float3 col = 0;
-    for (int k = 0; k < 8; k++)
-        col += tex.SampleLevel(smp, uv + blur * (k / 7.0 - 0.5), 0).rgb;
-    return float4(col / 8, 1);
+    for (int k = 0; k < N; k++)
+        col += tex.SampleLevel(smp, uv + blur * (k / (N - 1.0) - 0.5), 0).rgb;
+    return float4(col / N, 1);
 }
+float4 ps(V i) : SV_Target { return warp(i, 8); }
+float4 ps_ghost(V i) : SV_Target { return warp(i, 12); }
 // potato: shake only, one sample, no curve/roll/blur
 float4 ps_potato(V i) : SV_Target { return float4(tex.SampleLevel(smp, i.uv + offset, 0).rgb, 1); }
 )";
@@ -185,10 +187,11 @@ static ID3DBlob* compile(const char* entry, const char* target) {
 
 int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "--test")) return selfTest();
-    bool potato = false;
+    bool potato = false, ghost = false;
     float gain = 1.0f;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--potato")) potato = true;
+        else if (!strcmp(argv[i], "--ghost")) ghost = true;
         else gain = (float)atof(argv[i]);
     }
     if (!(gain > 0)) gain = 1.0f;
@@ -249,7 +252,7 @@ int main(int argc, char** argv) {
     check(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back), "GetBuffer");
     check(dev->CreateRenderTargetView(back, nullptr, &rtv), "RTV");
 
-    ID3DBlob* vsb = compile("vs", "vs_4_0"), * psb = compile(potato ? "ps_potato" : "ps", "ps_4_0");
+    ID3DBlob* vsb = compile("vs", "vs_4_0"), * psb = compile(potato ? "ps_potato" : ghost ? "ps_ghost" : "ps", "ps_4_0");
     ID3D11VertexShader* vs; ID3D11PixelShader* ps;
     check(dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &vs), "VS");
     check(dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &ps), "PS");
