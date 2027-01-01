@@ -277,7 +277,9 @@ int main(int argc, char** argv) {
     float quiet = 1;      // seconds of silence; starts hidden
     bool shown = false;
     const float invW = 1.0f / W, invH = 1.0f / H, aspect = (float)W / H;
-    puts("Running. Ctrl+Alt+Q to quit. WARNING: strong shaking and flicker-like motion.");
+    puts("[i] Running. Ctrl+Alt+Q to quit. WARNING: strong shaking and flicker-like motion.\n");
+    puts("[i] You can run Bassify using the following parameters, customize it the way you want:\n");
+    puts("[-] bassshake [gain] [--potato] [--ghost: 12 blur samples]   (gain default 1.0)   |   bassshake --test");
 
     for (;;) {
         MSG msg;
